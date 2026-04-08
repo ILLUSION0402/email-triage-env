@@ -1,0 +1,14 @@
+[project]
+name = "email-triage-env"
+version = "0.1.0"
+description = "Email triage system"
+authors = [
+    { name = "Mithil Reddy" }
+]
+dependencies = [
+    "gradio",
+]
+
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
