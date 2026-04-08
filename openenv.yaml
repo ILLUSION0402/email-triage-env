@@ -1,0 +1,86 @@
+name: email-triage-env
+version: "1.0.0"
+description: >
+  A real-world email triage environment where an AI agent must classify email priority,
+  route to the correct department, identify if a response is needed, and summarize
+  action items. Simulates a realistic business inbox triage workflow.
+
+author: "hackathon-participant"
+tags:
+  - openenv
+  - email
+  - triage
+  - nlp
+  - classification
+  - real-world
+
+tasks:
+  - id: 1
+    name: "Basic Email Triage"
+    difficulty: easy
+    description: "Triage emails with clear, unambiguous priority and routing signals"
+    num_steps: 3
+    expected_score_range: [0.7, 1.0]
+
+  - id: 2
+    name: "Ambiguous Signal Triage"
+    difficulty: medium
+    description: "Triage emails with mixed signals requiring contextual reasoning"
+    num_steps: 3
+    expected_score_range: [0.4, 0.75]
+
+  - id: 3
+    name: "Complex Business Email Triage"
+    difficulty: hard
+    description: "Triage emails requiring deep reading, business impact assessment, and regulatory awareness"
+    num_steps: 3
+    expected_score_range: [0.2, 0.6]
+
+observation_space:
+  type: object
+  fields:
+    - name: email_id
+      type: string
+    - name: subject
+      type: string
+    - name: body
+      type: string
+    - name: sender
+      type: string
+    - name: timestamp
+      type: string
+    - name: step_number
+      type: integer
+    - name: task_id
+      type: integer
+    - name: instructions
+      type: string
+
+action_space:
+  type: object
+  fields:
+    - name: priority
+      type: string
+      values: [low, medium, high, critical]
+    - name: department
+      type: string
+      values: [sales, support, billing, engineering, hr, spam]
+    - name: summary
+      type: string
+      description: "1-2 sentence summary of required action"
+    - name: needs_response
+      type: boolean
+
+reward:
+  type: float
+  range: [0.0, 1.0]
+  description: >
+    Weighted combination of: priority accuracy (40%), department routing (35%),
+    response decision (15%), summary quality (10%). Penalties applied for critical
+    misses. Partial credit given for near-correct routing.
+
+endpoints:
+  reset: POST /reset?task_id={1|2|3}
+  step: POST /step
+  state: GET /state
+  tasks: GET /tasks
