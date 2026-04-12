@@ -6,10 +6,12 @@ Emits structured [START], [STEP], [END] logs to stdout.
 """
 
 import os
+import sys
 import json
 import time
+import traceback
+
 import requests
-from openai import OpenAI
 
 # ─── Config from environment ─────────────────────────────────────────────────
 API_BASE_URL = os.environ.get("API_BASE_URL", "https://api.openai.com/v1")
@@ -17,7 +19,25 @@ MODEL_NAME   = os.environ.get("MODEL_NAME", "gpt-4o-mini")
 HF_TOKEN     = os.environ.get("HF_TOKEN", "")
 ENV_URL      = os.environ.get("ENV_URL", "http://localhost:7860")
 
-client = OpenAI(base_url=API_BASE_URL, api_key=HF_TOKEN or "dummy")
+# ─── Lazy client initialisation ──────────────────────────────────────────────
+_client = None
+
+def _get_client():
+    """Create the OpenAI client on first use so import-time errors are caught."""
+    global _client
+    if _client is None:
+        from openai import OpenAI          # import here so missing-package is caught
+        api_key = HF_TOKEN or os.environ.get("OPENAI_API_KEY", "dummy")
+        _client = OpenAI(base_url=API_BASE_URL, api_key=api_key)
+    return _client
+
+# ─── Default fallback action ─────────────────────────────────────────────────
+FALLBACK_ACTION = {
+    "priority": "medium",
+    "department": "support",
+    "summary": "Automated fallback — unable to process this email.",
+    "needs_response": True,
+}
 
 SYSTEM_PROMPT = """You are an expert email triage assistant for a B2B SaaS company.
 
@@ -41,77 +61,118 @@ Always respond with valid JSON only, in this exact format:
   "needs_response": true/false
 }"""
 
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
 def call_env(endpoint: str, method: str = "GET", data: dict = None) -> dict:
+    """Call the environment API with retries."""
     url = f"{ENV_URL}{endpoint}"
-    if method == "POST":
-        resp = requests.post(url, json=data, timeout=30)
-    else:
-        resp = requests.get(url, timeout=30)
-    resp.raise_for_status()
-    return resp.json()
+    last_err = None
+    for attempt in range(3):
+        try:
+            if method == "POST":
+                resp = requests.post(url, json=data, timeout=30)
+            else:
+                resp = requests.get(url, timeout=30)
+            resp.raise_for_status()
+            return resp.json()
+        except (requests.RequestException, ValueError) as exc:
+            last_err = exc
+            print(json.dumps({
+                "type": "STEP",
+                "warning": f"env call failed (attempt {attempt+1}/3): {exc}"
+            }), flush=True)
+            time.sleep(2 ** attempt)
+    raise RuntimeError(f"Environment unreachable after 3 attempts: {last_err}")
+
+
+def call_llm(email_prompt: str) -> dict:
+    """Call the LLM and return a parsed action dict; falls back on any error."""
+    try:
+        client = _get_client()
+        response = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": email_prompt},
+            ],
+            max_tokens=300,
+            temperature=0.0,
+        )
+        raw = response.choices[0].message.content.strip()
+
+        # Strip markdown fences if present
+        clean = raw.replace("```json", "").replace("```", "").strip()
+        action = json.loads(clean)
+
+        # Validate required keys
+        for key in ("priority", "department", "summary", "needs_response"):
+            if key not in action:
+                action[key] = FALLBACK_ACTION[key]
+        return action
+
+    except json.JSONDecodeError:
+        print(json.dumps({"type": "STEP", "warning": "LLM returned non-JSON, using fallback"}), flush=True)
+        return dict(FALLBACK_ACTION)
+    except Exception as exc:
+        print(json.dumps({"type": "STEP", "warning": f"LLM call error: {exc}"}), flush=True)
+        return dict(FALLBACK_ACTION)
+
+
+# ─── Task runner ──────────────────────────────────────────────────────────────
 
 def run_task(task_id: int) -> dict:
-    # Reset environment for this task
-    obs = call_env(f"/reset?task_id={task_id}", method="POST")
+    """Run a single task to completion, handling errors at every step."""
+    try:
+        obs = call_env(f"/reset?task_id={task_id}", method="POST")
+    except RuntimeError as exc:
+        print(json.dumps({"type": "STEP", "task_id": task_id, "error": str(exc)}), flush=True)
+        return {"task_id": task_id, "rewards": [], "avg_reward": 0.0}
+
     done = False
     task_rewards = []
     step_num = 0
 
     while not done:
         step_num += 1
-        email_prompt = f"""Subject: {obs['subject']}
-From: {obs['sender']}
-Time: {obs['timestamp']}
 
-{obs['body']}
-
-Instructions: {obs['instructions']}"""
-
-        # Call LLM
-        response = client.chat.completions.create(
-            model=MODEL_NAME,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": email_prompt}
-            ],
-            max_tokens=300,
-            temperature=0.0
-        )
-
-        raw = response.choices[0].message.content.strip()
-
-        # Parse action
+        # Build the prompt from the observation
         try:
-            # Strip markdown fences if present
-            clean = raw.replace("```json", "").replace("```", "").strip()
-            action = json.loads(clean)
-        except json.JSONDecodeError:
-            action = {
-                "priority": "medium",
-                "department": "support",
-                "summary": "Could not parse response.",
-                "needs_response": True
-            }
+            email_prompt = (
+                f"Subject: {obs.get('subject', 'N/A')}\n"
+                f"From: {obs.get('sender', 'N/A')}\n"
+                f"Time: {obs.get('timestamp', 'N/A')}\n\n"
+                f"{obs.get('body', '')}\n\n"
+                f"Instructions: {obs.get('instructions', '')}"
+            )
+        except Exception:
+            email_prompt = str(obs)
+
+        # Get action from LLM (never throws)
+        action = call_llm(email_prompt)
 
         # Step environment
-        result = call_env("/step", method="POST", data=action)
-        reward = result["reward"]["score"]
-        done = result["done"]
-        obs = result["observation"]
+        try:
+            result = call_env("/step", method="POST", data=action)
+            reward = result.get("reward", {}).get("score", 0.0)
+            done = result.get("done", True)
+            obs = result.get("observation", {})
+        except RuntimeError as exc:
+            print(json.dumps({"type": "STEP", "task_id": task_id, "error": str(exc)}), flush=True)
+            break
 
         task_rewards.append(reward)
 
-        # ── [STEP] log ──────────────────────────────────────────────────────
+        # ── [STEP] log ───────────────────────────────────────────────────
         print(json.dumps({
             "type": "STEP",
             "task_id": task_id,
             "step": step_num,
-            "email_id": result["observation"].get("email_id", ""),
+            "email_id": obs.get("email_id", ""),
             "action": action,
             "reward": reward,
-            "breakdown": result["reward"]["breakdown"],
-            "feedback": result["reward"]["feedback"],
-            "done": done
+            "breakdown": result.get("reward", {}).get("breakdown", {}),
+            "feedback": result.get("reward", {}).get("feedback", ""),
+            "done": done,
         }), flush=True)
 
         time.sleep(0.5)  # avoid rate limits
@@ -119,29 +180,50 @@ Instructions: {obs['instructions']}"""
     avg_reward = sum(task_rewards) / len(task_rewards) if task_rewards else 0.0
     return {"task_id": task_id, "rewards": task_rewards, "avg_reward": round(avg_reward, 4)}
 
+
+# ─── Entry point ──────────────────────────────────────────────────────────────
+
 def main():
-    print(json.dumps({
-        "type": "START",
-        "model": MODEL_NAME,
-        "env_url": ENV_URL,
-        "tasks": [1, 2, 3]
-    }), flush=True)
+    try:
+        # Validate that the environment is reachable before starting
+        print(json.dumps({
+            "type": "START",
+            "model": MODEL_NAME,
+            "env_url": ENV_URL,
+            "tasks": [1, 2, 3],
+        }), flush=True)
 
-    all_results = []
+        all_results = []
 
-    for task_id in [1, 2, 3]:
-        print(json.dumps({"type": "STEP", "task_id": task_id, "step": 0, "status": "starting_task"}), flush=True)
-        result = run_task(task_id)
-        all_results.append(result)
+        for task_id in [1, 2, 3]:
+            print(json.dumps({
+                "type": "STEP", "task_id": task_id,
+                "step": 0, "status": "starting_task",
+            }), flush=True)
+            result = run_task(task_id)
+            all_results.append(result)
 
-    overall_avg = sum(r["avg_reward"] for r in all_results) / len(all_results)
+        overall_avg = (
+            sum(r["avg_reward"] for r in all_results) / len(all_results)
+            if all_results else 0.0
+        )
 
-    print(json.dumps({
-        "type": "END",
-        "results": all_results,
-        "overall_avg_reward": round(overall_avg, 4),
-        "task_scores": {str(r["task_id"]): r["avg_reward"] for r in all_results}
-    }), flush=True)
+        print(json.dumps({
+            "type": "END",
+            "results": all_results,
+            "overall_avg_reward": round(overall_avg, 4),
+            "task_scores": {str(r["task_id"]): r["avg_reward"] for r in all_results},
+        }), flush=True)
+
+    except Exception:
+        # Catch-all: print traceback as a structured log and exit cleanly
+        print(json.dumps({
+            "type": "END",
+            "error": traceback.format_exc(),
+            "results": [],
+            "overall_avg_reward": 0.0,
+        }), flush=True)
+
 
 if __name__ == "__main__":
     main()
