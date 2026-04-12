@@ -16,4 +16,4 @@ EXPOSE 7860
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
   CMD python -c "import requests; requests.get('http://localhost:7860/').raise_for_status()"
 
-CMD ["python", "environment.py"]
+CMD ["uvicorn", "environment:app", "--host", "0.0.0.0", "--port", "7860"]
