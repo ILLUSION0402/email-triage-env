@@ -4,9 +4,11 @@ emoji: 📧
 colorFrom: blue
 colorTo: green
 sdk: docker
+app_port: 7860
 pinned: false
 tags:
   - openenv
+hf_oauth: false
 ---
 
 # 📧 Email Triage — OpenEnv Environment
@@ -109,7 +111,6 @@ export API_BASE_URL="https://api.openai.com/v1"
 export MODEL_NAME="gpt-4o-mini"
 export HF_TOKEN="your-token-here"
 export ENV_URL="http://localhost:7860"
-
 python inference.py
 ```
 
@@ -131,6 +132,7 @@ Tested with `gpt-4o-mini` (temperature=0):
 ## Expected Log Format
 
 The inference script emits structured JSON logs:
+
 ```
 {"type": "START", "model": "...", "tasks": [1, 2, 3]}
 {"type": "STEP", "task_id": 1, "step": 1, "reward": 0.92, ...}
